@@ -1,75 +1,105 @@
-[![Build](https://github.com/lscorcia/keycloak-cns-authenticator/workflows/Build/badge.svg)](https://github.com/lscorcia/keycloak-cns-authenticator/actions?query=workflow%3ABuild) 
-[![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/lscorcia/keycloak-cns-authenticator?sort=semver)](https://img.shields.io/github/v/release/lscorcia/keycloak-cns-authenticator?sort=semver) 
-[![GitHub All Releases](https://img.shields.io/github/downloads/lscorcia/keycloak-cns-authenticator/total)](https://img.shields.io/github/downloads/lscorcia/keycloak-cns-authenticator/total)
-[![GitHub issues](https://img.shields.io/github/issues/lscorcia/keycloak-cns-authenticator)](https://github.com/lscorcia/keycloak-cns-authenticator/issues)
-
 # keycloak-cns-authenticator
-Keycloak (https://www.keycloak.org/) custom authenticator for the Italian Carta Nazionale dei Servizi (CNS)
 
-## Project details
-The Italian CNS is an X.509 based authentication mechanism that uses digital certificates on Smart Cards/USB
-Tokens to provide trusted authentication to Public Administrations. There is a bunch of accredited institutions
-(https://eidas.agid.gov.it/TL/TSL-IT.xml) that can issue cards and they are widespread because every company
-in Italy must have at least one.
+Authenticator Keycloak per la **Carta Nazionale dei Servizi** (CNS / TS-CNS).
+Compatibile con **Keycloak 26.8.x** (Quarkus). Fork riscritto di
+[lscorcia/keycloak-cns-authenticator](https://github.com/lscorcia/keycloak-cns-authenticator),
+fermo a Keycloak 16.
 
-Keycloak natively supports X.509 authentication, however its use is really limited because it only allows
-the "corporate" use of certificates by requiring that all certificates are associated to existing users
-beforehand. This is obviously not the case for the Italian CNS.
+## Cosa fa
 
-This project aims to create a new Authenticator that automatically creates users when a new certificate
-is presented to Keycloak.
+1. Legge il certificato client tramite lo SPI `x509cert-lookup` di Keycloak
+   (tipicamente `nginx`, che termina il TLS e verifica la catena contro la TSL AgID).
+2. Valida il certificato con i controlli standard di Keycloak: scadenza, e se configurati
+   CRL / CRL Distribution Point / OCSP, key usage e policy.
+3. Estrae il **codice fiscale**, nell'ordine da:
+   - `serialNumber` del Subject (`TINIT-<CF>` o `IT:<CF>`)
+   - CN nel formato CNS `<CF>/<id carta>.<hash>`
+   - un codice fiscale valido qualsiasi presente nel CN
+4. Cerca l'utente con username `TINIT-<CF>`, lo stesso che producono i provider SPID e CIE
+   (mapper `${ATTRIBUTE.fiscalNumber}`). Quindi lo stesso cittadino resta **un solo utente**
+   qualunque metodo usi. Se non lo trova, cerca per attributo `fiscalNumber`.
+5. Se l'utente non esiste lo crea con nome e cognome (GIVENNAME / SURNAME), email se presente e `fiscalNumber`.
 
-## Status
-This project is under development, so for the moment I won't publish any release and you will have to build it yourself.  
-It works and allows the creation of users from the data contained in the client certificate. The attribute
-mapping is hardcoded - if you want to change it, please see file `CnsX509ClientCertificateAuthenticator.java`.
-
-Until the project gets to a stable release, it will be targeting the most recent release of Keycloak as 
-published on the website (see property `version.keycloak` in file pom.xml). Currently the main branch is 
-targeting Keycloak 16.1.1. **Do not use this provider with previous versions of Keycloak, it won't work!**
-
-I am also wondering if it should become a fully-fledged Identity Provider instead of an authenticator,
-but this will take quite some time to study and implement.
-
-## Build requirements
-* git
-* JDK8+
-* Maven
+Non ha dipendenze a runtime: usa solo le API del JDK e di Keycloak.
 
 ## Build
-Just run `mvn clean package` for a full rebuild. The output package will
-be generated under `target/cns-authenticator.jar`.
 
-## Deployment
-This provider should be deployed as a module, i.e. copied under
-`{$KEYCLOAK_PATH}/standalone/deployments/`, with the right permissions.
-Keycloak will take care of loading the module, no restart needed.  
-
-Use this command for reference:  
-```
-mvn clean package && \
-sudo install -C -o keycloak -g keycloak target/cns-authenticator.jar /opt/keycloak/standalone/deployments/
+```bash
+mvn clean package                              # target/cns-authenticator.jar
+mvn clean package -Dkeycloak.version=26.8.2    # per un'altra versione di Keycloak
 ```
 
-If successful you will find a new Execution Flow type called `CNS X509/Validate Username Form` in the
-`Add Execution` drop down list in the Authentication configuration screen.
+## Configurazione Keycloak
 
-## Open issues and limitations
-Feel free to open issues on GitHub if you spot something not working correctly!
+Opzioni già impostate nel `Dockerfile` dell'immagine:
 
-## Related projects
-If you are interested in Keycloak plugins for the various Italian national auth
-systems, you may be interested also in:
+```bash
+# build-time
+KC_SPI_X509CERT_LOOKUP__PROVIDER=nginx
+# runtime
+KC_SPI_X509CERT_LOOKUP__NGINX__SSL_CLIENT_CERT=SSL_CLIENT_CERT
+KC_SPI_X509CERT_LOOKUP__NGINX__TRUST_PROXY_VERIFICATION=true
+```
 
-* Keycloak SPID Provider - https://github.com/italia/spid-keycloak-provider/  
-A Keycloak provider for the SPID federation
+Con `trust-proxy-verification=true` Keycloak si fida della verifica di nginx, ma **solo se**
+riceve anche l'header `ssl-client-verify: SUCCESS`. Altrimenti scarta il certificato
+in silenzio: nel log compare `nginx could not verify the certificate`.
 
-* Keycloak CIE ID Provider - https://github.com/lscorcia/keycloak-cieid-provider/  
-A Keycloak provider for the CIE ID federation
+## Configurazione nginx
 
-* Keycloak CNS Authenticator - https://github.com/lscorcia/keycloak-cns-authenticator/  
-A Keycloak authenticator to login using CNS tokens and smart cards
+```nginx
+server {
+    listen 443 ssl;
+    server_name sso.example.it;
 
-## License
-This project is released under the Apache License 2.0, same as the main Keycloak
-package.
+    ssl_certificate     /etc/nginx/ssl/server.crt;
+    ssl_certificate_key /etc/nginx/ssl/server.key;
+
+    # Bundle delle CA dalla TSL AgID (vedi ../update-cns-from-tsl.sh)
+    ssl_client_certificate /etc/nginx/ssl/cns-ca-bundle.pem;
+    ssl_verify_client      optional;   # chi non ha la carta entra comunque
+    ssl_verify_depth       3;
+    # NON usare ssl_crl con il bundle della TSL (vedi lo script)
+
+    location / {
+        proxy_pass http://127.0.0.1:18080;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host  $host;
+
+        proxy_set_header SSL_CLIENT_CERT   $ssl_client_escaped_cert;
+        proxy_set_header ssl-client-verify $ssl_client_verify;
+    }
+}
+```
+
+> Con `ssl_verify_client optional` il browser può chiedere un certificato a **ogni** visitatore
+> di quel virtual host che ne abbia uno installato. Se dà fastidio, usa un virtual host dedicato
+> alla CNS.
+
+## Flow di autenticazione
+
+1. Authentication → duplica il flow `browser`, poi aggiungi l'execution **CNS X.509 (Carta Nazionale dei Servizi)**
+   come `Alternative`, **prima** del sotto-flow dei form.
+2. Configurazione dell'execution (opzionale, i default vanno bene):
+
+| Opzione | Default | Note |
+|---|---|---|
+| CNS: prefisso username | `TINIT-` | allineato a SPID/CIE |
+| CNS: attributo codice fiscale | `fiscalNumber` | deve essere dichiarato nello User Profile |
+| CNS: crea utente se non esiste | `true` | |
+| CNS: completa nome/cognome mancanti | `true` | |
+| Bypass identity confirmation | `false` | `true` = login diretto senza pagina di conferma |
+| CRL Distribution Point / OCSP | off | per controllare la revoca della carta |
+
+Senza configurazione si controlla solo la validità temporale del certificato.
+
+Per la revoca, il controllo CRL/OCSP di Keycloak deve verificare la firma con il certificato
+della CA emittente. Quindi va abilitato insieme a un truststore Keycloak che contenga le CA CNS
+(`KC_TRUSTSTORE_PATHS=/opt/keycloak/conf/cns-ca-bundle.pem`).
+
+## Test
+
+`mvn test` esegue i test del parser su certificati generati: CN classico CNS, serialNumber ETSI,
+`IT:`, omocodia. Il flusso completo è stato verificato su Keycloak 26.8.2 simulando nginx con gli header.
